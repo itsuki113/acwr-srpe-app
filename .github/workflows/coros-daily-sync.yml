@@ -1,0 +1,74 @@
+name: Daily COROS Sync & Encrypted Cloud Update
+
+on:
+  schedule:
+    # 09:00 JST (00:00 UTC) & 22:00 JST (13:00 UTC) every day
+    - cron: '0 0 * * *'
+    - cron: '0 13 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  sync-coros:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.commit.outputs.changed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install coros-mcp CLI
+        run: npm install -g coros-mcp
+
+      - name: Restore COROS OAuth token from encrypted secret
+        env:
+          COROS_TOKEN_JSON: ${{ secrets.COROS_TOKEN_JSON }}
+        run: |
+          if [ -z "$COROS_TOKEN_JSON" ]; then
+            echo "COROS_TOKEN_JSON secret is not configured."
+            exit 1
+          fi
+          mkdir -p "$HOME/.coros-mcp-skill-gateway-ts/us"
+          printf '%s' "$COROS_TOKEN_JSON" > "$HOME/.coros-mcp-skill-gateway-ts/us/token.json"
+          chmod 600 "$HOME/.coros-mcp-skill-gateway-ts/us/token.json"
+
+      - name: Fetch latest 45 days from COROS MCP
+        run: node scripts/coros-mcp-sync.mjs --days 45
+
+      - name: Encrypt snapshot with AES-256-GCM
+        env:
+          ACWR_CLOUD_PASSCODE: ${{ secrets.ACWR_CLOUD_PASSCODE }}
+        run: node scripts/encrypt-cloud-snapshot.mjs
+
+      - name: Commit encrypted snapshot if changed
+        id: commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/cloud-snapshot.enc.json
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No changes in encrypted snapshot."
+          else
+            git commit -m "chore: daily encrypted COROS sync [skip ci]"
+            git push origin HEAD:main
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy-pages:
+    needs: sync-coros
+    if: needs.sync-coros.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/deploy-pages.yml
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
